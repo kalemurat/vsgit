@@ -1,9 +1,15 @@
 import * as assert from 'assert';
-import { parseLog, parseRecentCheckouts, parseRefs, parseStashes, parseTrack, splitRemoteBranch } from '../../git/parsers';
+import { parseGitVersion, parseLog, parseRecentCheckouts, parseRefs, parseStashes, parseTrack, splitRemoteBranch } from '../../git/parsers';
 
 const F = '\0';
 
 suite('parsers', () => {
+	test('parseGitVersion reads major and minor', () => {
+		assert.deepStrictEqual(parseGitVersion('git version 2.50.1 (Apple Git-155)\n'), { major: 2, minor: 50 });
+		assert.deepStrictEqual(parseGitVersion('git version 2.28.0.windows.1'), { major: 2, minor: 28 });
+		assert.strictEqual(parseGitVersion('not git'), undefined);
+	});
+
 	test('parseTrack reads ahead/behind/gone', () => {
 		assert.deepStrictEqual(parseTrack(''), { ahead: 0, behind: 0, gone: false });
 		assert.deepStrictEqual(parseTrack('ahead 2'), { ahead: 2, behind: 0, gone: false });

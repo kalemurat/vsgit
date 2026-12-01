@@ -79,7 +79,9 @@ suite('VSGit integration', function () {
 
 	test('Update fast-forwards a branch that is not checked out', async () => {
 		const feature = (await repository.getRefs()).local.find(branch => branch.name === 'feature')!;
+		const lastFetch = await repository.getLastFetchTime();
 		await repository.fastForward(feature);
+		assert.strictEqual((await repository.getLastFetchTime())?.getTime(), lastFetch?.getTime(), 'fetching one branch keeps the last fetch time');
 
 		assert.strictEqual(fixture.git(fixture.work, 'rev-parse', 'feature'), fixture.git(fixture.work, 'rev-parse', 'origin/feature'));
 		assert.strictEqual(fixture.git(fixture.work, 'branch', '--show-current'), 'main', 'HEAD did not move');

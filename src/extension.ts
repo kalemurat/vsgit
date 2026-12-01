@@ -18,6 +18,7 @@ import { DisposableStore } from './util/disposable';
 export interface VsgitApi {
 	readonly registry: RepositoryRegistry | undefined;
 	readonly flows: Flows | undefined;
+	readonly runner: OperationRunner | undefined;
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<VsgitApi> {
@@ -27,7 +28,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<VsgitA
 	const gitExtension = vscode.extensions.getExtension<GitExtension>('vscode.git');
 	if (!gitExtension) {
 		log.error('The built-in Git extension (vscode.git) is not available');
-		return { registry: undefined, flows: undefined };
+		return { registry: undefined, flows: undefined, runner: undefined };
 	}
 	const git = gitExtension.isActive ? gitExtension.exports : await gitExtension.activate();
 
@@ -55,6 +56,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<VsgitA
 		get flows() {
 			return services?.flows;
 		},
+		get runner() {
+			return services?.runner;
+		},
 	};
 }
 
@@ -66,10 +70,11 @@ class Services implements vscode.Disposable {
 	private readonly disposables = new DisposableStore();
 	readonly registry: RepositoryRegistry;
 	readonly flows: Flows;
+	readonly runner: OperationRunner;
 
 	constructor(api: API, context: vscode.ExtensionContext, log: vscode.LogOutputChannel) {
 		this.registry = this.disposables.add(new RepositoryRegistry(api));
-		const runner = new OperationRunner(log);
+		const runner = this.runner = new OperationRunner(log);
 		const ctx: FlowContext = { registry: this.registry, runner, favorites: new FavoritesStore(context.workspaceState) };
 
 		const flows = {} as { -readonly [K in keyof Flows]: Flows[K] };

@@ -5,7 +5,8 @@ import type { OngoingOperation } from '../git/types';
 import { Settings } from '../settings';
 import { Debouncer } from '../util/async';
 import { DisposableStore } from '../util/disposable';
-import { fromNow, plural } from '../util/format';
+import { fromNow } from '../util/format';
+import { describeStatusTooltip } from './statusTooltip';
 
 /** Just left of the built-in Source Control items (priority 10000), i.e. where the branch is shown. */
 const PRIORITY = 10001;
@@ -98,38 +99,18 @@ export class BranchStatusBar implements vscode.Disposable {
 		this.item.text = parts.join(' ');
 		this.item.backgroundColor = ongoing ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
 
-		const tooltip = new vscode.MarkdownString('', true);
 		const upstream = head?.upstream ? `${head.upstream.remote}/${head.upstream.name}` : undefined;
-		tooltip.appendMarkdown(`**${escape(repository.name)}** — ${code(name)}`);
-		tooltip.appendMarkdown(upstream ? ` → ${code(upstream)}\n\n` : '\n\n');
-		if (!head?.name) {
-			tooltip.appendMarkdown('HEAD is detached\n\n');
-		} else if (!upstream) {
-			tooltip.appendMarkdown('No tracked branch\n\n');
-		} else if (behind === 0 && ahead === 0) {
-			tooltip.appendMarkdown(`Up to date with ${code(upstream)}\n\n`);
-		} else {
-			const counts = [
-				behind > 0 ? `$(arrow-down) ${plural(behind, 'incoming commit')}` : '',
-				ahead > 0 ? `$(arrow-up) ${plural(ahead, 'outgoing commit')}` : '',
-			].filter(Boolean);
-			tooltip.appendMarkdown(`${counts.join(' · ')}\n\n`);
-		}
-		if (ongoing) {
-			tooltip.appendMarkdown(`$(warning) ${ONGOING_LABELS[ongoing]} — finish or abort it from the Git menu\n\n`);
-		}
-		tooltip.appendMarkdown(lastFetch ? `Last fetch: ${fromNow(lastFetch)}\n\n` : 'Never fetched\n\n');
-		tooltip.appendMarkdown('_Click to show branches_');
+		const tooltip = new vscode.MarkdownString(describeStatusTooltip({
+			repository: repository.name,
+			branch: head?.name,
+			detachedAt: head?.name ? undefined : head?.commit?.slice(0, 8),
+			upstream,
+			ahead,
+			behind,
+			ongoing: ongoing ? ONGOING_LABELS[ongoing] : undefined,
+			lastFetch: lastFetch ? fromNow(lastFetch) : undefined,
+		}), true);
 		this.item.tooltip = tooltip;
 		this.item.show();
 	}
-}
-
-/** Backslash escapes are literal inside code spans, so only backticks need replacing there. */
-function code(text: string): string {
-	return `\`${text.replace(/`/g, "'")}\``;
-}
-
-function escape(text: string): string {
-	return text.replace(/[\\`*_{}[\]()#+\-.!|<>]/g, '\\$&');
 }

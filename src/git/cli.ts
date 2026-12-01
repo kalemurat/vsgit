@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import * as vscode from 'vscode';
+import { parseGitVersion } from './parsers';
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 
@@ -33,6 +34,7 @@ export class GitCommandError extends Error {
  */
 export class GitCli {
 	private readonly env: NodeJS.ProcessEnv;
+	private noWriteFetchHead: Promise<boolean> | undefined;
 
 	constructor(readonly gitPath: string) {
 		const env: NodeJS.ProcessEnv = {
@@ -51,6 +53,15 @@ export class GitCli {
 		delete env.GIT_ASKPASS;
 		delete env.SSH_ASKPASS;
 		this.env = env;
+	}
+
+	/** Whether git knows `fetch --no-write-fetch-head` (added in git 2.29). Asked once per session. */
+	supportsNoWriteFetchHead(): Promise<boolean> {
+		this.noWriteFetchHead ??= this.exec(process.cwd(), ['--version']).then(output => {
+			const version = parseGitVersion(output);
+			return version !== undefined && (version.major > 2 || (version.major === 2 && version.minor >= 29));
+		}, () => false);
+		return this.noWriteFetchHead;
 	}
 
 	/**

@@ -330,21 +330,35 @@ export class GitRepository {
 		return this.network(['fetch', '--all', ...prune], () => this.api.fetch({ all: true }), token);
 	}
 
-	fetch(remote: string, ref?: string, token?: vscode.CancellationToken): Promise<void> {
-		return this.network(['fetch', remote, ...(ref ? [ref] : [])], () => this.api.fetch({ remote, ref }), token);
+	/** Fetches `remote`, or only `ref` from it (a single-ref fetch leaves `FETCH_HEAD` alone, see `singleRefFetch`). */
+	async fetch(remote: string, ref?: string, token?: vscode.CancellationToken): Promise<void> {
+		const args = ref ? await this.singleRefFetch(remote, ref) : ['fetch', remote];
+		return this.network(args, () => this.api.fetch({ remote, ref }), token);
 	}
 
 	/**
 	 * Fast-forwards a branch that is not checked out to its upstream with
 	 * `git fetch <remote> <remoteRef>:<branch>`; git rejects the update unless it is a fast-forward.
 	 */
-	fastForward(branch: LocalBranch, token?: vscode.CancellationToken): Promise<void> {
+	async fastForward(branch: LocalBranch, token?: vscode.CancellationToken): Promise<void> {
 		const upstream = branch.upstream;
 		if (!upstream) {
-			return Promise.reject(new Error(`Tracked branch is not configured for '${branch.name}'`));
+			throw new Error(`Tracked branch is not configured for '${branch.name}'`);
 		}
 		const ref = `${upstream.remoteRef}:${branch.fullName}`;
-		return this.network(['fetch', upstream.remote, ref], () => this.api.fetch({ remote: upstream.remote, ref }), token);
+		return this.network(await this.singleRefFetch(upstream.remote, ref), () => this.api.fetch({ remote: upstream.remote, ref }), token);
+	}
+
+	/**
+	 * `git fetch <remote> <ref>` with `--no-write-fetch-head` where git supports it. The "Last fetch"
+	 * time (status bar tooltip, Branches popup) is `FETCH_HEAD`'s mtime; a fetch of one branch must
+	 * not reset it, or updating another branch reads as if the current branch's upstream had just
+	 * been fetched. Nothing reads `FETCH_HEAD` after these fetches: Pull merges the remote-tracking ref.
+	 * The API retry after a credential prompt cannot pass the option, so that path still writes it.
+	 */
+	private async singleRefFetch(remote: string, ref: string): Promise<string[]> {
+		const noWrite = await this.cli.supportsNoWriteFetchHead() ? ['--no-write-fetch-head'] : [];
+		return ['fetch', ...noWrite, remote, ref];
 	}
 
 	/**

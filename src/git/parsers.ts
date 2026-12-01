@@ -182,3 +182,9 @@ export function parseStashes(output: string): StashEntry[] {
 export function parseNulSeparated(output: string): string[] {
 	return output.split('\0').filter(Boolean);
 }
+
+/** Reads `major.minor` from `git --version` output (e.g. "git version 2.50.1 (Apple Git-155)"). */
+export function parseGitVersion(output: string): { major: number; minor: number } | undefined {
+	const match = /git version (\d+)\.(\d+)/.exec(output);
+	return match ? { major: Number(match[1]), minor: Number(match[2]) } : undefined;
+}

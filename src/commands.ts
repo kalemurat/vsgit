@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { Flows } from './flows/context';
 import { Commands, type OperationRunner } from './flows/runner';
-import { errorSummary } from './git/errors';
+import { errorSummary, isCancellation } from './git/errors';
 import type { GitRepository } from './git/gitRepository';
 import type { RepositoryRegistry } from './git/repositoryRegistry';
 import type { BranchesPopup } from './ui/branchesPopup';
@@ -59,7 +59,9 @@ export function registerCommands(services: CommandServices): vscode.Disposable {
 			try {
 				await handler(...args);
 			} catch (error) {
-				runner.error(errorSummary(error));
+				if (!isCancellation(error)) {
+					runner.error(errorSummary(error));
+				}
 			}
 		});
 

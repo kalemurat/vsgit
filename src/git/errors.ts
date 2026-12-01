@@ -1,3 +1,5 @@
+import * as vscode from 'vscode';
+
 /** Error codes the built-in Git extension attaches as `gitErrorCode` (see `GitErrorCodes` in git.d.ts). */
 export const GitErrorCode = {
 	BranchNotFullyMerged: 'BranchNotFullyMerged',
@@ -60,4 +62,19 @@ export function isFastForwardRejected(error: unknown): boolean {
 
 export function isPushRejected(error: unknown): boolean {
 	return gitErrorCode(error) === GitErrorCode.PushRejected;
+}
+
+/** The user cancelled the operation (see `GitCli.exec` and `OperationRunner.withCancellation`). */
+export function isCancellation(error: unknown): boolean {
+	return error instanceof vscode.CancellationError;
+}
+
+/**
+ * git needed to ask for credentials or to confirm an SSH host key and could not, because the
+ * processes this extension starts have no prompt (`GIT_TERMINAL_PROMPT=0`, no askpass helper).
+ * "Authentication failed" counts too: git has then discarded the stored credentials, so a retry
+ * through VS Code asks for new ones.
+ */
+export function needsCredentialPrompt(error: unknown): boolean {
+	return /terminal prompts disabled|could not read (Username|Password) for|Authentication failed for|Host key verification failed|Permission denied \(publickey/.test(rawErrorText(error));
 }

@@ -7,9 +7,10 @@ import { openCommitChanges, toCommitItem, type CommitPickItem } from '../ui/comm
 import { buildIncomingItems, hasIncomingCommits, type IncomingBranch, type IncomingBranchItem } from '../ui/incomingBranches';
 import { confirm, separator, showMultiPicker, showPicker, type Separator } from '../ui/quickInput';
 import { sortRefs } from '../ui/refItems';
+import { describeBranchUpdate, describePending, describeProjectUpdate, describeUpdatedBranches } from '../ui/updateMessages';
 import { plural, quote } from '../util/format';
 import type { FlowContext, Flows } from './context';
-import type { Outcome } from './runner';
+import { isCancelled, type ReportProgress } from './runner';
 
 type UpdateChoice = UpdateMethod | 'reset';
 
@@ -19,6 +20,26 @@ export interface BranchUpdateResult {
 	readonly rejected: readonly IncomingBranch[];
 	/** Failures the runner already reported (network, conflicts, …). */
 	readonly failed: readonly IncomingBranch[];
+	/** Branches left as they were because the user cancelled. */
+	readonly cancelled: readonly IncomingBranch[];
+}
+
+/** What updating the checked-out branch did in one repository; `skipped` covers a detached HEAD, no tracked branch or a declined reset. */
+export type CurrentBranchUpdate = 'updated' | 'failed' | 'cancelled' | 'skipped';
+
+interface FetchResult {
+	readonly fetched: readonly GitRepository[];
+	readonly total: number;
+	readonly allSucceeded: boolean;
+	readonly cancelled: boolean;
+}
+
+interface UpdatePlan {
+	readonly repository: GitRepository;
+	readonly branch: string;
+	readonly upstream: string;
+	/** False when the branch tracks another local branch, which needs no fetch. */
+	readonly fetchFirst: boolean;
 }
 
 interface UpdateMethodItem extends vscode.QuickPickItem {
@@ -45,14 +66,23 @@ interface PushActionItem extends vscode.QuickPickItem {
 	readonly force: boolean;
 }
 
-/** Fetch, Pull, Push, Update Project and per-branch Update. */
+/**
+ * Fetch, Pull, Push, Update Project and per-branch Update.
+ *
+ * Network steps (fetches, fast-forwards) run under a notification with a Cancel button, which stops
+ * the git processes still running. Merge, rebase and reset steps run afterwards in the status bar
+ * and are never interrupted, because stopping git midway would leave a half-updated working tree;
+ * a cancel pressed before they start skips them.
+ */
 export class SyncFlows {
 	constructor(private readonly ctx: FlowContext, private readonly flows: Flows) {}
 
 	/** Fetches all remotes of every given repository (the Branches popup's fetch button). */
 	async fetch(repositories: readonly GitRepository[]): Promise<void> {
 		const result = await this.fetchRepositories(repositories);
-		if (result?.allSucceeded) {
+		if (result?.cancelled) {
+			this.reportFetchCancelled(result);
+		} else if (result?.allSucceeded) {
 			vscode.window.setStatusBarMessage('$(check) Fetch finished', 4000);
 		}
 	}
@@ -64,6 +94,10 @@ export class SyncFlows {
 	async fetchAndReview(repositories: readonly GitRepository[]): Promise<void> {
 		const result = await this.fetchRepositories(repositories);
 		if (!result) {
+			return;
+		}
+		if (result.cancelled) {
+			this.reportFetchCancelled(result);
 			return;
 		}
 		const incoming = await this.findIncomingBranches(result.fetched);
@@ -121,40 +155,65 @@ export class SyncFlows {
 	/**
 	 * Updates each branch from its tracked branch without fetching again: the current branch is merged
 	 * or rebased with `method`, any other branch is fast-forwarded without a checkout. Repositories
-	 * run in parallel, the branches of one repository one after another.
+	 * run in parallel, the branches of one repository one after another. Cancel stops the
+	 * fast-forwards in flight and skips the branches not started yet; a merge or rebase that has
+	 * already started is completed.
 	 */
 	async updateBranches(entries: readonly IncomingBranch[], method: UpdateMethod): Promise<BranchUpdateResult> {
 		const byRepository = new Map<GitRepository, IncomingBranch[]>();
 		for (const entry of entries) {
 			byRepository.set(entry.repository, [...(byRepository.get(entry.repository) ?? []), entry]);
 		}
-		const result = { updated: [] as IncomingBranch[], rejected: [] as IncomingBranch[], failed: [] as IncomingBranch[] };
-		await Promise.all([...byRepository.values()].map(async list => {
-			for (const entry of list) {
-				result[await this.updateIncomingBranch(entry, method)].push(entry);
-			}
-		}));
+		const result = { updated: [] as IncomingBranch[], rejected: [] as IncomingBranch[], failed: [] as IncomingBranch[], cancelled: [] as IncomingBranch[] };
+		const title = entries.length === 1 ? `Updating ${entries[0].branch.name}` : `Updating ${plural(entries.length, 'branch', 'branches')}`;
+		await this.ctx.runner.withCancellation(title, async (token, report) => {
+			let done = 0;
+			const progress = (): void => {
+				if (entries.length > 1) {
+					report(`${done} of ${entries.length} done`);
+				}
+			};
+			progress();
+			await Promise.all([...byRepository.values()].map(async list => {
+				for (const entry of list) {
+					result[token.isCancellationRequested ? 'cancelled' : await this.updateIncomingBranch(entry, method, token)].push(entry);
+					done++;
+					progress();
+				}
+			}));
+		});
 		return result;
 	}
 
-	private async updateIncomingBranch({ repository, branch }: IncomingBranch, method: UpdateMethod): Promise<keyof BranchUpdateResult> {
+	private async updateIncomingBranch({ repository, branch }: IncomingBranch, method: UpdateMethod, token: vscode.CancellationToken): Promise<keyof BranchUpdateResult> {
 		// Read HEAD now rather than trusting the listing: the user may have switched branches meanwhile.
 		if (repository.currentBranchName === branch.name) {
-			return (await this.integrateUpstream(repository, method, false)).ok ? 'updated' : 'failed';
+			const outcome = await this.ctx.runner.run(repository, `Updating ${branch.name}`,
+				() => this.integrateUpstream(repository, method), { token, showProgress: false });
+			return outcome.ok ? 'updated' : isCancelled(outcome) ? 'cancelled' : 'failed';
 		}
 		const outcome = await this.ctx.runner.run(repository, `Updating ${branch.name}`,
-			() => repository.fastForward(branch), { handled: isFastForwardRejected });
+			() => repository.fastForward(branch, token), { handled: isFastForwardRejected, token, showProgress: false });
 		if (outcome.ok) {
 			return 'updated';
+		}
+		if (isCancelled(outcome)) {
+			return 'cancelled';
 		}
 		return isFastForwardRejected(outcome.error) ? 'rejected' : 'failed';
 	}
 
-	private reportBranchUpdates({ updated, rejected }: BranchUpdateResult): void {
+	private reportBranchUpdates({ updated, rejected, cancelled }: BranchUpdateResult): void {
+		const parts: string[] = [];
 		if (updated.length > 0) {
-			const repositoryCount = new Set(updated.map(entry => entry.repository)).size;
-			const where = repositoryCount > 1 ? ` in ${plural(repositoryCount, 'repository', 'repositories')}` : '';
-			vscode.window.setStatusBarMessage(`$(check) Updated ${plural(updated.length, 'branch', 'branches')}${where}`, 5000);
+			const names = updated.map(({ repository, branch }) => ({ branch: branch.name, repository: repository.name }));
+			parts.push(describeUpdatedBranches(names, this.ctx.registry.all.length > 1));
+		}
+		if (cancelled.length > 0) {
+			parts.push(`Update cancelled: ${plural(cancelled.length, 'branch', 'branches')} left unchanged`);
+		}
+		if (parts.length > 0) {
+			vscode.window.setStatusBarMessage(`${cancelled.length > 0 ? '$(circle-slash)' : '$(check)'} ${parts.join(' · ')}`, 5000);
 		}
 		if (rejected.length === 1) {
 			const [{ repository, branch }] = rejected;
@@ -183,19 +242,51 @@ export class SyncFlows {
 		}
 	}
 
-	/** Fetches every repository that has a remote; undefined when none has. */
-	private async fetchRepositories(repositories: readonly GitRepository[]): Promise<{ fetched: GitRepository[]; allSucceeded: boolean } | undefined> {
+	/**
+	 * Fetches every repository that has a remote, all at once, under one notification whose Cancel
+	 * button stops the fetches still running. Undefined when no repository has a remote.
+	 */
+	private async fetchRepositories(repositories: readonly GitRepository[]): Promise<FetchResult | undefined> {
 		const withRemotes = repositories.filter(repository => repository.remoteNames.length > 0);
 		if (withRemotes.length === 0) {
 			this.ctx.runner.error('No remotes are configured. Use Manage Remotes… to add one.');
 			return undefined;
 		}
-		const outcomes = await Promise.all(withRemotes.map(repository =>
-			this.ctx.runner.run(repository, `Fetching ${repository.name}`, () => repository.fetchAll())));
-		return {
-			fetched: withRemotes.filter((_, index) => outcomes[index].ok),
-			allSucceeded: outcomes.every(outcome => outcome.ok),
+		const title = withRemotes.length === 1 ? `Fetching ${withRemotes[0].name}` : `Fetching ${plural(withRemotes.length, 'repository', 'repositories')}`;
+		return this.ctx.runner.withCancellation(title, async (token, report) => {
+			const outcomes = await this.inParallel(withRemotes, report, repository =>
+				this.ctx.runner.run(repository, `Fetching ${repository.name}`, () => repository.fetchAll(token), { token, showProgress: false }));
+			return {
+				fetched: withRemotes.filter((_, index) => outcomes[index].ok),
+				total: withRemotes.length,
+				allSucceeded: outcomes.every(outcome => outcome.ok),
+				cancelled: outcomes.some(isCancelled),
+			};
+		});
+	}
+
+	private reportFetchCancelled({ fetched, total }: FetchResult): void {
+		const detail = total > 1 ? `: ${fetched.length} of ${plural(total, 'repository', 'repositories')} fetched` : '';
+		vscode.window.setStatusBarMessage(`$(circle-slash) Fetch cancelled${detail}`, 5000);
+	}
+
+	/** Runs `task` for every repository at once; the notification names the repositories still running. */
+	private inParallel<T>(repositories: readonly GitRepository[], report: ReportProgress, task: (repository: GitRepository) => Promise<T>): Promise<T[]> {
+		const pending = new Set(repositories);
+		const update = (): void => {
+			if (repositories.length > 1) {
+				report(describePending(repositories.length, [...pending].map(repository => repository.name)));
+			}
 		};
+		update();
+		return Promise.all(repositories.map(async repository => {
+			try {
+				return await task(repository);
+			} finally {
+				pending.delete(repository);
+				update();
+			}
+		}));
 	}
 
 	/** Git | Update Project…: fetches and integrates the tracked branch in every repository. */
@@ -204,9 +295,7 @@ export class SyncFlows {
 		if (!method) {
 			return;
 		}
-		for (const repository of repositories) {
-			await this.updateCurrentBranch(repository, method);
-		}
+		await this.updateCurrentBranches(repositories, method);
 	}
 
 	/** Branch popup → Update: the current branch is updated in place, other branches are fast-forwarded. */
@@ -219,19 +308,18 @@ export class SyncFlows {
 			this.ctx.runner.error(`Tracked branch is not configured for ${quote(branch.name)}`);
 			return;
 		}
-		const upstreamName = branch.upstream.name;
-		const outcome = await this.ctx.runner.run(repository, `Updating ${branch.name}`, async () => {
-			await repository.fastForward(branch);
-			return repository.countCommits(`${branch.commit}..${branch.fullName}`);
-		}, { handled: isFastForwardRejected });
+		const upstream = branch.upstream.name;
+		const outcome = await this.ctx.runner.withCancellation(`Updating ${branch.name}`, token =>
+			this.ctx.runner.run(repository, `Updating ${branch.name}`, async () => {
+				await repository.fastForward(branch, token);
+				return repository.countCommits(`${branch.commit}..${branch.fullName}`);
+			}, { handled: isFastForwardRejected, token, showProgress: false }));
 		if (outcome.ok) {
-			const message = outcome.value === 0
-				? `${quote(branch.name)} is already up to date with ${upstreamName}`
-				: `${quote(branch.name)} updated with ${plural(outcome.value, 'commit')} from ${upstreamName}`;
+			const message = describeBranchUpdate({ branch: branch.name, upstream, commits: outcome.value, checkedOut: false, repository: this.repositoryLabel(repository) });
 			vscode.window.setStatusBarMessage(`$(check) ${message}`, 5000);
-			return;
-		}
-		if (isFastForwardRejected(outcome.error)) {
+		} else if (isCancelled(outcome)) {
+			vscode.window.setStatusBarMessage(`$(circle-slash) Update cancelled: ${quote(branch.name)} was not changed`, 5000);
+		} else if (isFastForwardRejected(outcome.error)) {
 			await this.offerCheckoutAndUpdate(repository, branch);
 		}
 	}
@@ -249,56 +337,105 @@ export class SyncFlows {
 
 	/**
 	 * Fetches all remotes, then merges, rebases or resets the current branch onto its upstream.
-	 * Returns false when the branch could not be updated.
+	 * Returns false when the branch was not updated (failed, cancelled or not updatable).
 	 */
 	async updateCurrentBranch(repository: GitRepository, method: UpdateChoice): Promise<boolean> {
+		return (await this.updateCurrentBranches([repository], method)).get(repository) === 'updated';
+	}
+
+	/**
+	 * Updates the checked-out branch of every repository from its tracked branch, the way WebStorm's
+	 * Update Project does: all repositories are fetched at once under one notification whose Cancel
+	 * button stops the fetches, then each branch is merged, rebased or reset. A cancel pressed before
+	 * that second step leaves every branch unchanged (only remote-tracking branches may have moved).
+	 */
+	async updateCurrentBranches(repositories: readonly GitRepository[], method: UpdateChoice): Promise<Map<GitRepository, CurrentBranchUpdate>> {
+		const results = new Map<GitRepository, CurrentBranchUpdate>();
+		const plans: UpdatePlan[] = [];
+		for (const repository of repositories) {
+			const plan = await this.planUpdate(repository, method);
+			if (plan) {
+				plans.push(plan);
+			} else {
+				results.set(repository, 'skipped');
+			}
+		}
+
+		const toFetch = plans.filter(plan => plan.fetchFirst).map(plan => plan.repository);
+		if (toFetch.length > 0) {
+			const title = plans.length === 1 ? `Updating ${plans[0].branch}` : `Updating ${plural(plans.length, 'repository', 'repositories')}`;
+			const fetch = await this.ctx.runner.withCancellation(title, async (token, report) => {
+				const outcomes = await this.inParallel(toFetch, report, repository =>
+					this.ctx.runner.run(repository, `Fetching ${repository.name}`, () => repository.fetchAll(token), { token, showProgress: false }));
+				return { outcomes, cancelled: token.isCancellationRequested };
+			});
+			if (fetch.cancelled) {
+				plans.forEach(plan => results.set(plan.repository, 'cancelled'));
+				vscode.window.setStatusBarMessage('$(circle-slash) Update cancelled: no branch was changed', 5000);
+				return results;
+			}
+			toFetch.forEach((repository, index) => {
+				if (!fetch.outcomes[index].ok) {
+					results.set(repository, 'failed');
+				}
+			});
+		}
+
+		const updates = await Promise.all(plans.filter(plan => !results.has(plan.repository)).map(async plan => {
+			const outcome = await this.ctx.runner.run(plan.repository, `Updating ${plan.branch}`, () => this.integrateUpstream(plan.repository, method));
+			results.set(plan.repository, outcome.ok ? 'updated' : 'failed');
+			return outcome.ok ? { plan, commits: outcome.value } : undefined;
+		}));
+		const done = updates.filter(update => update !== undefined);
+		if (done.length === 1 && plans.length === 1) {
+			const [{ plan, commits }] = done;
+			const message = describeBranchUpdate({ branch: plan.branch, upstream: plan.upstream, commits, checkedOut: true, repository: this.repositoryLabel(plan.repository) });
+			vscode.window.setStatusBarMessage(`$(check) ${message}`, 5000);
+		} else if (done.length > 0) {
+			const message = describeProjectUpdate(done.map(({ plan, commits }) => ({ repository: plan.repository.name, branch: plan.branch, commits })));
+			vscode.window.setStatusBarMessage(`$(check) ${message}`, 8000);
+		}
+		return results;
+	}
+
+	/** Checks that the repository's current branch can be updated and, for a reset, asks first. */
+	private async planUpdate(repository: GitRepository, method: UpdateChoice): Promise<UpdatePlan | undefined> {
 		const branch = repository.currentBranchName;
 		const upstream = repository.api.state.HEAD?.upstream;
 		if (!branch) {
 			this.ctx.runner.error(`Cannot update ${quote(repository.name)}: HEAD is detached`);
-			return false;
+			return undefined;
 		}
 		if (!upstream) {
 			this.ctx.runner.error(`Tracked branch is not configured for ${quote(branch)} in ${quote(repository.name)}`);
-			return false;
+			return undefined;
 		}
 		const upstreamName = upstream.remote === '.' ? upstream.name : `${upstream.remote}/${upstream.name}`;
 		if (method === 'reset' && !(await confirm(
 			`Do you want to reset local branch ${quote(branch)} to ${quote(upstreamName)}?`, 'Reset', 'Local commits will be dropped.'))) {
-			return false;
+			return undefined;
 		}
-
-		const outcome = await this.integrateUpstream(repository, method, upstream.remote !== '.');
-		if (outcome.ok) {
-			const message = outcome.value === 0
-				? `All files are up-to-date in ${quote(repository.name)}`
-				: `${quote(branch)} updated with ${plural(outcome.value, 'commit')} from ${upstreamName}`;
-			vscode.window.setStatusBarMessage(`$(check) ${message}`, 5000);
-		}
-		return outcome.ok;
+		return { repository, branch, upstream: upstreamName, fetchFirst: upstream.remote !== '.' };
 	}
 
-	/**
-	 * Optionally fetches all remotes, then merges, rebases or resets the current branch onto
-	 * `@{upstream}`. The outcome holds the number of incoming commits.
-	 */
-	private integrateUpstream(repository: GitRepository, method: UpdateChoice, fetchFirst: boolean): Promise<Outcome<number>> {
-		return this.ctx.runner.run(repository, `Updating ${repository.name}`, async () => {
-			if (fetchFirst) {
-				await repository.fetchAll();
+	/** Merges, rebases or resets the current branch onto `@{upstream}`; resolves with the number of incoming commits. */
+	private async integrateUpstream(repository: GitRepository, method: UpdateChoice): Promise<number> {
+		const incoming = await repository.countCommits('HEAD..@{upstream}');
+		if (incoming > 0 || method === 'reset') {
+			if (method === 'merge') {
+				await repository.merge('@{upstream}');
+			} else if (method === 'rebase') {
+				await repository.rebase({ upstream: '@{upstream}' });
+			} else {
+				await repository.reset('@{upstream}', 'keep');
 			}
-			const incoming = await repository.countCommits('HEAD..@{upstream}');
-			if (incoming > 0 || method === 'reset') {
-				if (method === 'merge') {
-					await repository.merge('@{upstream}');
-				} else if (method === 'rebase') {
-					await repository.rebase({ upstream: '@{upstream}' });
-				} else {
-					await repository.reset('@{upstream}', 'keep');
-				}
-			}
-			return incoming;
-		});
+		}
+		return incoming;
+	}
+
+	/** The repository name for messages, when more than one repository is open. */
+	private repositoryLabel(repository: GitRepository): string | undefined {
+		return this.ctx.registry.all.length > 1 ? repository.name : undefined;
 	}
 
 	/** Git | Pull…: choose a remote branch and options, then fetch it and merge or rebase. */
@@ -469,8 +606,19 @@ export class SyncFlows {
 
 	private async runPull(repository: GitRepository, source: RemoteBranch, method: UpdateMethod, mergeOptions: readonly MergeOption[]): Promise<void> {
 		const current = repository.currentBranchName ?? 'HEAD';
+		const fetch = await this.ctx.runner.withCancellation(`Pulling ${source.name}`, async token => ({
+			outcome: await this.ctx.runner.run(repository, `Fetching ${source.name}`,
+				() => repository.fetch(source.remote, source.branchName, token), { token, showProgress: false }),
+			cancelled: token.isCancellationRequested,
+		}));
+		if (fetch.cancelled) {
+			vscode.window.setStatusBarMessage(`$(circle-slash) Pull cancelled: ${quote(current)} was not changed`, 5000);
+			return;
+		}
+		if (!fetch.outcome.ok) {
+			return;
+		}
 		const outcome = await this.ctx.runner.run(repository, `Pulling ${source.name}`, async () => {
-			await repository.fetch(source.remote, source.branchName);
 			if (method === 'rebase') {
 				await repository.rebase({ upstream: source.fullName, flags: mergeOptions.filter(option => option === '--no-verify') });
 			} else {

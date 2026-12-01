@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import type { Change, ForcePushMode, Repository } from '../typings/git';
 import { SerialQueue } from '../util/async';
 import type { GitCli } from './cli';
+import { needsCredentialPrompt } from './errors';
 import { LOG_FORMAT, parseLog, parseNulSeparated, parseRecentCheckouts, parseRefs, parseStashes, REF_FORMAT, STASH_FORMAT } from './parsers';
 import type { CommitSummary, Head, LocalBranch, MergeOption, OngoingOperation, RefsSnapshot, ResetMode, StashEntry } from './types';
 
@@ -319,26 +320,55 @@ export class GitRepository {
 		await this.git(['remote', 'set-url', name, url]);
 	}
 
-	// ---- Network (through the API, so VS Code handles authentication) ---------------------------
+	// ---- Network ---------------------------------------------------------------------------------
+	// Fetches run git directly because the `vscode.git` API takes no cancellation token; see `network`.
+	// Pushes stay on the API (not cancellable), so VS Code handles their authentication.
 
-	fetchAll(): Promise<void> {
-		return this.api.fetch({ all: true });
+	/** `git fetch --all`, with `--prune` when `git.pruneOnFetch` is set, as the built-in Fetch does. */
+	fetchAll(token?: vscode.CancellationToken): Promise<void> {
+		const prune = vscode.workspace.getConfiguration('git', this.rootUri).get<boolean>('pruneOnFetch', false) ? ['--prune'] : [];
+		return this.network(['fetch', '--all', ...prune], () => this.api.fetch({ all: true }), token);
 	}
 
-	fetch(remote: string, ref?: string): Promise<void> {
-		return this.api.fetch({ remote, ref });
+	fetch(remote: string, ref?: string, token?: vscode.CancellationToken): Promise<void> {
+		return this.network(['fetch', remote, ...(ref ? [ref] : [])], () => this.api.fetch({ remote, ref }), token);
 	}
 
 	/**
 	 * Fast-forwards a branch that is not checked out to its upstream with
 	 * `git fetch <remote> <remoteRef>:<branch>`; git rejects the update unless it is a fast-forward.
 	 */
-	fastForward(branch: LocalBranch): Promise<void> {
+	fastForward(branch: LocalBranch, token?: vscode.CancellationToken): Promise<void> {
 		const upstream = branch.upstream;
 		if (!upstream) {
 			return Promise.reject(new Error(`Tracked branch is not configured for '${branch.name}'`));
 		}
-		return this.api.fetch({ remote: upstream.remote, ref: `${upstream.remoteRef}:${branch.fullName}` });
+		const ref = `${upstream.remoteRef}:${branch.fullName}`;
+		return this.network(['fetch', upstream.remote, ref], () => this.api.fetch({ remote: upstream.remote, ref }), token);
+	}
+
+	/**
+	 * Runs a fetch through `GitCli`, which can stop it when `token` is cancelled (every git process
+	 * of the fetch gets SIGTERM; git removes its lock files on that signal).
+	 *
+	 * Those processes have no way to ask for credentials: VS Code's askpass helper is only available
+	 * to git processes the built-in Git extension starts. When git needed to ask, the fetch is retried
+	 * through the API instead (`viaApi`), where VS Code prompts as usual; that retry cannot be cancelled.
+	 * Credential helpers (keychain, Git Credential Manager) and an SSH agent work without a prompt.
+	 */
+	private async network(args: readonly string[], viaApi: () => Promise<void>, token?: vscode.CancellationToken): Promise<void> {
+		try {
+			await this.git(args, token);
+		} catch (error) {
+			if (!needsCredentialPrompt(error) || token?.isCancellationRequested) {
+				throw error;
+			}
+			await viaApi();
+			return;
+		}
+		// The built-in Git extension would notice the new refs through its file watcher; refreshing now
+		// updates HEAD's ahead/behind right away, as a fetch through the API does.
+		await this.api.status().catch(() => undefined);
 	}
 
 	push(remote: string, branch: string, setUpstream: boolean, force: boolean): Promise<void> {
